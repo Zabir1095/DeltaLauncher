@@ -63,6 +63,9 @@ jobs:
       - name: Build APK
         run: |
           dotnet publish G3Mdroid/G3Mdroid.csproj -c Release -o out \
+            -p:RunAOTCompilation=false \
+            -p:PublishTrimmed=false \
+            -p:AndroidEnableProfiledAot=false \
             -p:AcceptAndroidSDKLicenses=True \
             -p:AndroidKeyStore=true \
             -p:AndroidSigningKeyStore="$RUNNER_TEMP/g3mdroid.keystore" \
