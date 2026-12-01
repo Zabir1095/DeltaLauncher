@@ -54,6 +54,9 @@ jobs:
       - name: Match target framework
         run: sed -i "s/net8.0-android/${{ steps.utmt.outputs.tfm }}-android/" G3Mdroid/G3Mdroid.csproj
 
+      - name: Set arm64 for the app only
+        run: sed -i 's#<RuntimeIdentifier>android-arm64</RuntimeIdentifier>#<RuntimeIdentifiers>android-arm64</RuntimeIdentifiers>#' G3Mdroid/G3Mdroid.csproj
+
       - name: Create signing key
         run: |
           keytool -genkey -v -keystore "$RUNNER_TEMP/g3mdroid.keystore" -alias g3mdroid \
