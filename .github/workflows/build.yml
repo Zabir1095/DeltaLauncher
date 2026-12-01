@@ -1,0 +1,76 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      utmt_ref:
+        description: "UndertaleModTool tag/branch (empty = latest release)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack project zip
+        run: |
+          unzip -q "$(ls *.zip | head -1)"
+          cp -r g3m-android/G3Mdroid ./G3Mdroid
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Download UndertaleModTool
+        id: utmt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          REF="${{ github.event.inputs.utmt_ref }}"
+          if [ -z "$REF" ]; then
+            REF=$(gh api repos/UnderminersTeam/UndertaleModTool/releases/latest --jq .tag_name || true)
+          fi
+          if [ -z "$REF" ]; then REF=master; fi
+          echo "Using UndertaleModTool ref: $REF"
+          git clone --depth 1 --recurse-submodules --branch "$REF" https://github.com/UnderminersTeam/UndertaleModTool.git UndertaleModTool
+          TFM=$(grep -ohE 'net[0-9]+\.[0-9]+' UndertaleModTool/UndertaleModLib/UndertaleModLib.csproj | head -1 || true)
+          if [ -z "$TFM" ]; then TFM=net8.0; fi
+          VER=${TFM#net}
+          echo "tfm=$TFM" >> "$GITHUB_OUTPUT"
+          echo "sdk=${VER%%.*}.0.x" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ steps.utmt.outputs.sdk }}
+
+      - run: dotnet workload install android
+
+      - name: Match target framework
+        run: sed -i "s/net8.0-android/${{ steps.utmt.outputs.tfm }}-android/" G3Mdroid/G3Mdroid.csproj
+
+      - name: Create signing key
+        run: |
+          keytool -genkey -v -keystore "$RUNNER_TEMP/g3mdroid.keystore" -alias g3mdroid \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass g3mg3m -keypass g3mg3m -dname "CN=G3Mdroid"
+
+      - name: Build APK
+        run: |
+          dotnet publish G3Mdroid/G3Mdroid.csproj -c Release -o out \
+            -p:AcceptAndroidSDKLicenses=True \
+            -p:AndroidKeyStore=true \
+            -p:AndroidSigningKeyStore="$RUNNER_TEMP/g3mdroid.keystore" \
+            -p:AndroidSigningKeyAlias=g3mdroid \
+            -p:AndroidSigningKeyPass=g3mg3m \
+            -p:AndroidSigningStorePass=g3mg3m
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: G3Mdroid-apk
+          path: out/*.apk
