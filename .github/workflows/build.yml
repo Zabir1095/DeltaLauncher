@@ -54,21 +54,18 @@ jobs:
       - name: Match target framework
         run: sed -i "s/net8.0-android/${{ steps.utmt.outputs.tfm }}-android/" G3Mdroid/G3Mdroid.csproj
 
-      - name: Set arm64 for the app only
-        run: sed -i 's#<RuntimeIdentifier>android-arm64</RuntimeIdentifier>#<RuntimeIdentifiers>android-arm64</RuntimeIdentifiers>#' G3Mdroid/G3Mdroid.csproj
-
       - name: Create signing key
         run: |
           keytool -genkey -v -keystore "$RUNNER_TEMP/g3mdroid.keystore" -alias g3mdroid \
             -keyalg RSA -keysize 2048 -validity 10000 \
             -storepass g3mg3m -keypass g3mg3m -dname "CN=G3Mdroid"
 
-      - name: Restore
-        run: dotnet restore G3Mdroid/G3Mdroid.csproj
+      - name: Restore (arm64 for everything)
+        run: dotnet restore G3Mdroid/G3Mdroid.csproj -r android-arm64
 
       - name: Build APK
         run: |
-          dotnet publish G3Mdroid/G3Mdroid.csproj -c Release \
+          dotnet publish G3Mdroid/G3Mdroid.csproj -c Release -r android-arm64 --no-restore \
             -p:RunAOTCompilation=false \
             -p:PublishTrimmed=false \
             -p:AndroidEnableProfiledAot=false \
