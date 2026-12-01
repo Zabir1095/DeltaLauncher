@@ -60,9 +60,12 @@ jobs:
             -keyalg RSA -keysize 2048 -validity 10000 \
             -storepass g3mg3m -keypass g3mg3m -dname "CN=G3Mdroid"
 
+      - name: Restore
+        run: dotnet restore G3Mdroid/G3Mdroid.csproj
+
       - name: Build APK
         run: |
-          dotnet publish G3Mdroid/G3Mdroid.csproj -c Release -o out \
+          dotnet publish G3Mdroid/G3Mdroid.csproj -c Release \
             -p:RunAOTCompilation=false \
             -p:PublishTrimmed=false \
             -p:AndroidEnableProfiledAot=false \
@@ -72,6 +75,12 @@ jobs:
             -p:AndroidSigningKeyAlias=g3mdroid \
             -p:AndroidSigningKeyPass=g3mg3m \
             -p:AndroidSigningStorePass=g3mg3m
+
+      - name: Collect APK
+        run: |
+          mkdir -p out
+          find G3Mdroid/bin -name "*.apk" -exec cp {} out/ \;
+          ls -la out
 
       - uses: actions/upload-artifact@v4
         with:
