@@ -79,7 +79,6 @@ jobs:
 
       - name: Signing key
         run: |
-          # The project ships a fixed key, so every build is signed the same way and can be installed over the last one.
           if [ -f G3Mdroid/signing/g3mdroid.keystore ]; then
             echo "Using the project's fixed signing key"
             cp G3Mdroid/signing/g3mdroid.keystore "$RUNNER_TEMP/g3mdroid.keystore"
@@ -89,22 +88,21 @@ jobs:
               -storepass g3mg3m -keypass g3mg3m -dname "CN=G3Mdroid"
           fi
 
-
       - name: Build gmRunner native library (arm64-v8a)
         if: ${{ github.event.inputs.include_gmrunner != 'false' }}
         run: |
           set -e
           rm -rf gmrunner-src gmrunner-build
           git clone --depth 1 --recurse-submodules https://github.com/KliffDesaix/gmrunner.git gmrunner-src
+
+          echo "=== Downloading SDL2 2.32.10 into third_party/SDL2 ==="
+          mkdir -p gmrunner-src/third_party/SDL2
+          curl -fsSL https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-2.32.10.tar.gz -o /tmp/SDL2.tar.gz
+          tar -xzf /tmp/SDL2.tar.gz -C gmrunner-src/third_party/SDL2 --strip-components=1
+          rm -f /tmp/SDL2.tar.gz
+          ls -la gmrunner-src/third_party/SDL2/CMakeLists.txt
+
           echo "=== gmrunner-src layout ==="
-                - name: Build gmRunner native library (arm64-v8a)
-        if: ${{ github.event.inputs.include_gmrunner != 'false' }}
-        run: |
-          set -e
-          rm -rf gmrunner-src gmrunner-build
-          git clone --depth 1 --recurse-submodules https://github.com/KliffDesaix/gmrunner.git gmrunner-src
-          echo "=== gmrunner-src layout ==="   # ← paste the SDL2 lines right ABOVE this line
-          
           find gmrunner-src -maxdepth 3 -not -path '*/.git/*' | head -n 80
 
           mkdir -p G3Mdroid/NativeLibs/arm64-v8a
@@ -126,7 +124,12 @@ jobs:
 
           if [ -n "$CMAKE_SRC" ] && [ -f "$TOOLCHAIN" ]; then
             echo "Configuring CMake from $CMAKE_SRC"
-            cmake -S "$CMAKE_SRC" -B gmrunner-build               -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN"               -DANDROID_ABI=arm64-v8a               -DANDROID_PLATFORM=android-24               -DCMAKE_BUILD_TYPE=Release               -DBUILD_SHARED_LIBS=ON
+            cmake -S "$CMAKE_SRC" -B gmrunner-build \
+              -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
+              -DANDROID_ABI=arm64-v8a \
+              -DANDROID_PLATFORM=android-24 \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_SHARED_LIBS=ON
             cmake --build gmrunner-build -j
             find gmrunner-build -name "*.so" -exec cp -v {} G3Mdroid/NativeLibs/arm64-v8a/ \;
           elif [ -f gmrunner-src/android/gradlew ]; then
@@ -180,7 +183,16 @@ jobs:
           BUILD_TOOLS=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 2>/dev/null | sort -V | tail -1 || true)
           if [ -n "$BUILD_TOOLS" ] && [ -x "$BUILD_TOOLS/zipalign" ] && [ -x "$BUILD_TOOLS/apksigner" ]; then
             "$BUILD_TOOLS/zipalign" -p -f 4 out/G3Mdroid-signed.apk out/G3Mdroid-aligned.apk
-            "$BUILD_TOOLS/apksigner" sign               --ks "$RUNNER_TEMP/g3mdroid.keystore"               --ks-key-alias g3mdroid               --ks-pass pass:g3mg3m               --key-pass pass:g3mg3m               --v1-signing-enabled true               --v2-signing-enabled true               --v3-signing-enabled true               --out out/G3Mdroid-final.apk               out/G3Mdroid-aligned.apk
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks "$RUNNER_TEMP/g3mdroid.keystore" \
+              --ks-key-alias g3mdroid \
+              --ks-pass pass:g3mg3m \
+              --key-pass pass:g3mg3m \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --out out/G3Mdroid-final.apk \
+              out/G3Mdroid-aligned.apk
             rm -f out/G3Mdroid-signed.apk out/G3Mdroid-aligned.apk
             mv out/G3Mdroid-final.apk out/G3Mdroid-signed.apk
             "$BUILD_TOOLS/apksigner" verify --verbose --print-certs out/G3Mdroid-signed.apk
