@@ -102,6 +102,10 @@ jobs:
           rm -f /tmp/SDL2.tar.gz
           ls -la gmrunner-src/third_party/SDL2/CMakeLists.txt
 
+          echo "=== Copying SDL2 Android Java sources ==="
+          mkdir -p G3Mdroid/Java/org/libsdl/app
+          cp -v gmrunner-src/third_party/SDL2/android-project/app/src/main/java/org/libsdl/app/*.java G3Mdroid/Java/org/libsdl/app/
+
           echo "=== gmrunner-src layout ==="
           find gmrunner-src -maxdepth 3 -not -path '*/.git/*' | head -n 80
 
@@ -140,6 +144,15 @@ jobs:
           else
             echo "ERROR: No recognized Android build file found in gmrunner-src"
             exit 1
+          fi
+
+          # Bundle libc++_shared.so if libmain.so dynamically depends on it
+          if [ -f G3Mdroid/NativeLibs/arm64-v8a/libmain.so ]; then
+            READELF=$(find "$NDK_DIR" -name "llvm-readelf" 2>/dev/null | head -1 || true)
+            if [ -n "$READELF" ] && "$READELF" -d G3Mdroid/NativeLibs/arm64-v8a/libmain.so | grep -q "libc++_shared.so"; then
+              CPP_SO=$(find "$NDK_DIR/toolchains/llvm/prebuilt" -path "*aarch64-linux-android*/libc++_shared.so" 2>/dev/null | head -1 || true)
+              if [ -n "$CPP_SO" ]; then cp -v "$CPP_SO" G3Mdroid/NativeLibs/arm64-v8a/; fi
+            fi
           fi
 
           echo "=== Packaged native libraries ==="
