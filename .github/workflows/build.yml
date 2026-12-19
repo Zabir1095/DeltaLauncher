@@ -9,6 +9,11 @@ on:
         description: "UndertaleModTool tag/branch (empty = latest release)"
         required: false
         default: ""
+      include_gmrunner:
+        description: "Build & bundle open-source gmRunner (GPL-3.0, arm64-v8a) inside the APK"
+        required: false
+        type: boolean
+        default: true
 
 jobs:
   build:
@@ -19,8 +24,26 @@ jobs:
 
       - name: Unpack project zip
         run: |
-          unzip -q "$(ls *.zip | head -1)"
-          cp -r g3m-android/G3Mdroid ./G3Mdroid
+          set -e
+          ZIP=$(ls *.zip 2>/dev/null | head -1 || true)
+          if [ -n "$ZIP" ]; then
+            mkdir -p _unpack
+            unzip -qo "$ZIP" -d _unpack
+            if [ -d _unpack/g3m-android/G3Mdroid ]; then
+              rm -rf ./G3Mdroid
+              cp -r _unpack/g3m-android/G3Mdroid ./G3Mdroid
+            elif [ -d _unpack/G3Mdroid ]; then
+              rm -rf ./G3Mdroid
+              cp -r _unpack/G3Mdroid ./G3Mdroid
+            else
+              echo "ERROR: Could not find G3Mdroid folder inside $ZIP"
+              ls -la _unpack
+              exit 1
+            fi
+          elif [ ! -d ./G3Mdroid ]; then
+            echo "ERROR: No project zip and no G3Mdroid directory found"
+            exit 1
+          fi
 
       - uses: actions/setup-java@v4
         with:
@@ -54,11 +77,66 @@ jobs:
       - name: Match target framework
         run: sed -i "s/net8.0-android/${{ steps.utmt.outputs.tfm }}-android/" G3Mdroid/G3Mdroid.csproj
 
-      - name: Create signing key
+      - name: Signing key
         run: |
-          keytool -genkey -v -keystore "$RUNNER_TEMP/g3mdroid.keystore" -alias g3mdroid \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass g3mg3m -keypass g3mg3m -dname "CN=G3Mdroid"
+          # The project ships a fixed key, so every build is signed the same way and can be installed over the last one.
+          if [ -f G3Mdroid/signing/g3mdroid.keystore ]; then
+            echo "Using the project's fixed signing key"
+            cp G3Mdroid/signing/g3mdroid.keystore "$RUNNER_TEMP/g3mdroid.keystore"
+          else
+            keytool -genkey -v -keystore "$RUNNER_TEMP/g3mdroid.keystore" -alias g3mdroid \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass g3mg3m -keypass g3mg3m -dname "CN=G3Mdroid"
+          fi
+
+
+      - name: Build gmRunner native library (arm64-v8a)
+        if: ${{ github.event.inputs.include_gmrunner != 'false' }}
+        run: |
+          set -e
+          rm -rf gmrunner-src gmrunner-build
+          git clone --depth 1 --recurse-submodules https://github.com/KliffDesaix/gmrunner.git gmrunner-src
+          echo "=== gmrunner-src layout ==="
+          find gmrunner-src -maxdepth 3 -not -path '*/.git/*' | head -n 80
+
+          mkdir -p G3Mdroid/NativeLibs/arm64-v8a
+          NDK_DIR=$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 2>/dev/null | sort -V | tail -1 || true)
+          if [ -z "$NDK_DIR" ]; then
+            echo "Android NDK not found; installing NDK r26d..."
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;26.3.11579264"
+            NDK_DIR="$ANDROID_HOME/ndk/26.3.11579264"
+          fi
+          TOOLCHAIN="$NDK_DIR/build/cmake/android.toolchain.cmake"
+          echo "Using NDK toolchain: $TOOLCHAIN"
+
+          CMAKE_SRC=""
+          if [ -f gmrunner-src/android/app/src/main/cpp/CMakeLists.txt ]; then
+            CMAKE_SRC="gmrunner-src/android/app/src/main/cpp"
+          elif [ -f gmrunner-src/CMakeLists.txt ]; then
+            CMAKE_SRC="gmrunner-src"
+          fi
+
+          if [ -n "$CMAKE_SRC" ] && [ -f "$TOOLCHAIN" ]; then
+            echo "Configuring CMake from $CMAKE_SRC"
+            cmake -S "$CMAKE_SRC" -B gmrunner-build               -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN"               -DANDROID_ABI=arm64-v8a               -DANDROID_PLATFORM=android-24               -DCMAKE_BUILD_TYPE=Release               -DBUILD_SHARED_LIBS=ON
+            cmake --build gmrunner-build -j
+            find gmrunner-build -name "*.so" -exec cp -v {} G3Mdroid/NativeLibs/arm64-v8a/ \;
+          elif [ -f gmrunner-src/android/gradlew ]; then
+            echo "Trying gmrunner android/ Gradle build"
+            chmod +x gmrunner-src/android/gradlew
+            (cd gmrunner-src/android && ./gradlew assembleRelease --no-daemon)
+            find gmrunner-src/android -path "*arm64-v8a/*.so" -exec cp -v {} G3Mdroid/NativeLibs/arm64-v8a/ \;
+          else
+            echo "ERROR: No recognized Android build file found in gmrunner-src"
+            exit 1
+          fi
+
+          echo "=== Packaged native libraries ==="
+          ls -la G3Mdroid/NativeLibs/arm64-v8a/
+          if [ -z "$(ls -A G3Mdroid/NativeLibs/arm64-v8a/*.so 2>/dev/null)" ]; then
+            echo "ERROR: No arm64-v8a .so libraries were produced by gmRunner build!"
+            exit 1
+          fi
 
       - name: Restore (arm64 for everything)
         run: dotnet restore G3Mdroid/G3Mdroid.csproj -r android-arm64
@@ -76,13 +154,35 @@ jobs:
             -p:AndroidSigningKeyPass=g3mg3m \
             -p:AndroidSigningStorePass=g3mg3m
 
-      - name: Collect APK
+      - name: Collect, align, sign & verify APK
         run: |
+          set -e
           mkdir -p out
-          find G3Mdroid/bin -name "*.apk" -exec cp {} out/ \;
-          ls -la out
+          RAW=$(find G3Mdroid/bin -name "*-Signed.apk" | head -1)
+          if [ -z "$RAW" ]; then
+            RAW=$(find G3Mdroid/bin -name "*.apk" | head -1)
+          fi
+          if [ -z "$RAW" ]; then
+            echo "ERROR: No APK found!"
+            exit 1
+          fi
+          echo "Found APK: $RAW"
+          cp "$RAW" out/G3Mdroid-signed.apk
+
+          BUILD_TOOLS=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 2>/dev/null | sort -V | tail -1 || true)
+          if [ -n "$BUILD_TOOLS" ] && [ -x "$BUILD_TOOLS/zipalign" ] && [ -x "$BUILD_TOOLS/apksigner" ]; then
+            "$BUILD_TOOLS/zipalign" -p -f 4 out/G3Mdroid-signed.apk out/G3Mdroid-aligned.apk
+            "$BUILD_TOOLS/apksigner" sign               --ks "$RUNNER_TEMP/g3mdroid.keystore"               --ks-key-alias g3mdroid               --ks-pass pass:g3mg3m               --key-pass pass:g3mg3m               --v1-signing-enabled true               --v2-signing-enabled true               --v3-signing-enabled true               --out out/G3Mdroid-final.apk               out/G3Mdroid-aligned.apk
+            rm -f out/G3Mdroid-signed.apk out/G3Mdroid-aligned.apk
+            mv out/G3Mdroid-final.apk out/G3Mdroid-signed.apk
+            "$BUILD_TOOLS/apksigner" verify --verbose --print-certs out/G3Mdroid-signed.apk
+          fi
+          if [ -n "$BUILD_TOOLS" ] && [ -x "$BUILD_TOOLS/aapt2" ]; then
+            "$BUILD_TOOLS/aapt2" dump badging out/G3Mdroid-signed.apk | head -n 25
+          fi
+          ls -lh out/
 
       - uses: actions/upload-artifact@v4
         with:
           name: G3Mdroid-apk
-          path: out/*.apk
+          path: out/G3Mdroid-signed.apk
