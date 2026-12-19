@@ -97,6 +97,14 @@ jobs:
           rm -rf gmrunner-src gmrunner-build
           git clone --depth 1 --recurse-submodules https://github.com/KliffDesaix/gmrunner.git gmrunner-src
           echo "=== gmrunner-src layout ==="
+                - name: Build gmRunner native library (arm64-v8a)
+        if: ${{ github.event.inputs.include_gmrunner != 'false' }}
+        run: |
+          set -e
+          rm -rf gmrunner-src gmrunner-build
+          git clone --depth 1 --recurse-submodules https://github.com/KliffDesaix/gmrunner.git gmrunner-src
+          echo "=== gmrunner-src layout ==="   # ← paste the SDL2 lines right ABOVE this line
+          
           find gmrunner-src -maxdepth 3 -not -path '*/.git/*' | head -n 80
 
           mkdir -p G3Mdroid/NativeLibs/arm64-v8a
