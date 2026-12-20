@@ -107,99 +107,56 @@ jobs:
           mkdir -p G3Mdroid/Java/org/libsdl/app
           cp -v gmrunner-src/third_party/SDL2/android-project/app/src/main/java/org/libsdl/app/*.java G3Mdroid/Java/org/libsdl/app/
 
-          echo "=== Patching gmRunner: disable built-in on-screen controls by default ==="
+          echo "=== Patching gmRunner: EXACT default-off grey controls & floating menu ==="
           python3 - << 'PYEOF'
           import os, re, subprocess
 
           root = "gmrunner-src"
-          exts = (".c", ".cc", ".cpp", ".cxx", ".h", ".hpp")
-          hits = []
-          all_src = {}
-          for dp, _, fns in os.walk(root):
-              if "/.git" in dp or "/third_party/" in dp:
-                  continue
-              for fn in fns:
-                  if fn.lower().endswith(exts):
-                      fp = os.path.join(dp, fn)
-                      try:
-                          txt = open(fp, "r", encoding="utf-8", errors="ignore").read()
-                      except Exception:
-                          continue
-                      all_src[fp] = txt
-                      if (
-                          "on-screen controls" in txt.lower()
-                          or "onscreen" in txt.lower()
-                          or "touchcontrols" in fp.lower()
-                          or "touch_controls" in fp.lower()
-                          or "gamemenu" in fp.lower()
-                      ):
-                          hits.append(fp)
+          patched = []
 
-          print(f"Found {len(hits)} candidate source file(s):")
-          for fp in sorted(hits):
-              print(f"  - {fp}")
-              for i, line in enumerate(all_src[fp].splitlines(), 1):
-                  low = line.lower()
-                  if len(line.strip()) <= 180 and any(
-                      k in low
-                      for k in (
-                          "on-screen",
-                          "onscreen",
-                          "floating button",
-                          "controls_mode",
-                          "controlsmode",
-                          "touch_mode",
-                          "touchmode",
-                          "show_touch",
-                          "showtouch",
-                          "touch_controls",
-                          "touchcontrols",
-                      )
-                  ):
-                      print(f"      L{i}: {line}")
-
-          for doc in ("docs/MOBILE.md", "docs/SWITCH.md"):
-              dp = os.path.join(root, doc)
-              if os.path.exists(dp):
-                  print(f"--- {doc} (control/ini lines) ---")
-                  for i, line in enumerate(open(dp, "r", encoding="utf-8", errors="ignore"), 1):
-                      if any(k in line.lower() for k in ("on-screen", "onscreen", "touch", "control", "ini")):
-                          print(f"  L{i}: {line.rstrip()}")
-
-          changed_files = 0
-          enum_pat = re.compile(
-              r'(\b(?:touch|on_?screen|overlay|pad|gamepad|controls?)[A-Za-z0-9_]*\s*(?:=\s*|\{))'
-              r'([A-Za-z0-9_]*::)(k?Auto|AUTO)(\b)',
-              re.IGNORECASE,
-          )
-          bool_pat = re.compile(
-              r'(\b(?:show_?touch|touch_?enabled|on_?screen_?controls|draw_?touch|show_?on_?screen|touch_?overlay)\w*\s*=\s*)true(\b)',
-              re.IGNORECASE,
-          )
-
-          for fp in sorted(hits):
-              txt = all_src[fp]
-              def repl_enum(m):
-                  prefix, scope, auto_tok, suffix = m.groups()
-                  off_tok = "OFF" if auto_tok.isupper() else ("kOff" if auto_tok.startswith("k") else "Off")
-                  if (scope + off_tok) in txt or any((scope + off_tok) in t for t in all_src.values()):
-                      return f"{prefix}{scope}{off_tok}{suffix}"
-                  return m.group(0)
-              new_txt = enum_pat.sub(repl_enum, txt)
-              new_txt = bool_pat.sub(r'\1false\2', new_txt)
-
+          # 1. Host.h: int touchControls = 0 -> 2 (off), int touchMode = 0 -> 2 (off)
+          host_h = os.path.join(root, "src/platform/sdl/Host.h")
+          if os.path.exists(host_h):
+              txt = open(host_h, "r", encoding="utf-8").read()
+              new_txt = re.sub(r'(\bint\s+touchControls\s*=\s*)0(\s*;)', r'\g<1>2\2', txt)
+              new_txt = re.sub(r'(\bint\s+touchMode\s*=\s*)0(\s*;)', r'\g<1>2\2', new_txt)
               if new_txt != txt:
-                  with open(fp, "w", encoding="utf-8") as out:
-                      out.write(new_txt)
-                  changed_files += 1
-                  print(f"PATCHED: {fp}")
+                  open(host_h, "w", encoding="utf-8").write(new_txt)
+                  patched.append(host_h)
 
-          print(f"Total files patched: {changed_files}")
-          if changed_files > 0:
+          # 2. TargetMobile.cpp: true, // touchControls -> false, // touchControls
+          target_cpp = os.path.join(root, "src/platform/sdl/TargetMobile.cpp")
+          if os.path.exists(target_cpp):
+              txt = open(target_cpp, "r", encoding="utf-8").read()
+              new_txt = re.sub(r'(\b)true(\s*,\s*//\s*touchControls\b)', r'\1false\2', txt)
+              if new_txt != txt:
+                  open(target_cpp, "w", encoding="utf-8").write(new_txt)
+                  patched.append(target_cpp)
+
+          # 3. GameMenu.cpp: hide the floating menu button
+          menu_cpp = os.path.join(root, "src/platform/sdl/GameMenu.cpp")
+          if os.path.exists(menu_cpp):
+              txt = open(menu_cpp, "r", encoding="utf-8").read()
+              new_txt = re.sub(
+                  r'bool\s+visible\s*=\s*shortcut\s*==\s*FLOATING_BUTTON\s*&&\s*\([^;]+;',
+                  'bool visible = false;',
+                  txt,
+              )
+              new_txt = re.sub(
+                  r'bool\s+buttonVisible\s*=\s*!open\s*&&\s*shortcut\s*==\s*FLOATING_BUTTON\s*&&\s*\([^;]+;',
+                  'bool buttonVisible = false;',
+                  new_txt,
+              )
+              if new_txt != txt:
+                  open(menu_cpp, "w", encoding="utf-8").write(new_txt)
+                  patched.append(menu_cpp)
+
+          print(f"Total files patched: {len(patched)}")
+          for p in patched:
+              print(f"  PATCHED: {p}")
+          if patched:
               diff = subprocess.run(["git", "-C", root, "diff"], capture_output=True, text=True)
-              print(diff.stdout[:8000])
-          else:
-              print("NOTE: No exact enum/bool default matched automatically; check the candidate lines above to add a targeted patch.")
+              print(diff.stdout)
           PYEOF
 
           echo "=== gmrunner-src layout ==="
