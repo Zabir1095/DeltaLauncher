@@ -79,6 +79,7 @@ jobs:
 
       - name: Signing key
         run: |
+          # The project ships a fixed key, so every build is signed the same way and can be installed over the last one.
           if [ -f G3Mdroid/signing/g3mdroid.keystore ]; then
             echo "Using the project's fixed signing key"
             cp G3Mdroid/signing/g3mdroid.keystore "$RUNNER_TEMP/g3mdroid.keystore"
@@ -88,13 +89,13 @@ jobs:
               -storepass g3mg3m -keypass g3mg3m -dname "CN=G3Mdroid"
           fi
 
+
       - name: Build gmRunner native library (arm64-v8a)
         if: ${{ github.event.inputs.include_gmrunner != 'false' }}
         run: |
           set -e
           rm -rf gmrunner-src gmrunner-build
           git clone --depth 1 --recurse-submodules https://github.com/KliffDesaix/gmrunner.git gmrunner-src
-
           echo "=== Downloading SDL2 2.32.10 into third_party/SDL2 ==="
           mkdir -p gmrunner-src/third_party/SDL2
           curl -fsSL https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-2.32.10.tar.gz -o /tmp/SDL2.tar.gz
@@ -105,6 +106,101 @@ jobs:
           echo "=== Copying SDL2 Android Java sources ==="
           mkdir -p G3Mdroid/Java/org/libsdl/app
           cp -v gmrunner-src/third_party/SDL2/android-project/app/src/main/java/org/libsdl/app/*.java G3Mdroid/Java/org/libsdl/app/
+
+          echo "=== Patching gmRunner: disable built-in on-screen controls by default ==="
+          python3 - << 'PYEOF'
+          import os, re, subprocess
+
+          root = "gmrunner-src"
+          exts = (".c", ".cc", ".cpp", ".cxx", ".h", ".hpp")
+          hits = []
+          all_src = {}
+          for dp, _, fns in os.walk(root):
+              if "/.git" in dp or "/third_party/" in dp:
+                  continue
+              for fn in fns:
+                  if fn.lower().endswith(exts):
+                      fp = os.path.join(dp, fn)
+                      try:
+                          txt = open(fp, "r", encoding="utf-8", errors="ignore").read()
+                      except Exception:
+                          continue
+                      all_src[fp] = txt
+                      if (
+                          "on-screen controls" in txt.lower()
+                          or "onscreen" in txt.lower()
+                          or "touchcontrols" in fp.lower()
+                          or "touch_controls" in fp.lower()
+                          or "gamemenu" in fp.lower()
+                      ):
+                          hits.append(fp)
+
+          print(f"Found {len(hits)} candidate source file(s):")
+          for fp in sorted(hits):
+              print(f"  - {fp}")
+              for i, line in enumerate(all_src[fp].splitlines(), 1):
+                  low = line.lower()
+                  if len(line.strip()) <= 180 and any(
+                      k in low
+                      for k in (
+                          "on-screen",
+                          "onscreen",
+                          "floating button",
+                          "controls_mode",
+                          "controlsmode",
+                          "touch_mode",
+                          "touchmode",
+                          "show_touch",
+                          "showtouch",
+                          "touch_controls",
+                          "touchcontrols",
+                      )
+                  ):
+                      print(f"      L{i}: {line}")
+
+          for doc in ("docs/MOBILE.md", "docs/SWITCH.md"):
+              dp = os.path.join(root, doc)
+              if os.path.exists(dp):
+                  print(f"--- {doc} (control/ini lines) ---")
+                  for i, line in enumerate(open(dp, "r", encoding="utf-8", errors="ignore"), 1):
+                      if any(k in line.lower() for k in ("on-screen", "onscreen", "touch", "control", "ini")):
+                          print(f"  L{i}: {line.rstrip()}")
+
+          changed_files = 0
+          enum_pat = re.compile(
+              r'(\b(?:touch|on_?screen|overlay|pad|gamepad|controls?)[A-Za-z0-9_]*\s*(?:=\s*|\{))'
+              r'([A-Za-z0-9_]*::)(k?Auto|AUTO)(\b)',
+              re.IGNORECASE,
+          )
+          bool_pat = re.compile(
+              r'(\b(?:show_?touch|touch_?enabled|on_?screen_?controls|draw_?touch|show_?on_?screen|touch_?overlay)\w*\s*=\s*)true(\b)',
+              re.IGNORECASE,
+          )
+
+          for fp in sorted(hits):
+              txt = all_src[fp]
+              def repl_enum(m):
+                  prefix, scope, auto_tok, suffix = m.groups()
+                  off_tok = "OFF" if auto_tok.isupper() else ("kOff" if auto_tok.startswith("k") else "Off")
+                  if (scope + off_tok) in txt or any((scope + off_tok) in t for t in all_src.values()):
+                      return f"{prefix}{scope}{off_tok}{suffix}"
+                  return m.group(0)
+              new_txt = enum_pat.sub(repl_enum, txt)
+              new_txt = bool_pat.sub(r'\1false\2', new_txt)
+
+              if new_txt != txt:
+                  with open(fp, "w", encoding="utf-8") as out:
+                      out.write(new_txt)
+                  changed_files += 1
+                  print(f"PATCHED: {fp}")
+
+          print(f"Total files patched: {changed_files}")
+          if changed_files > 0:
+              diff = subprocess.run(["git", "-C", root, "diff"], capture_output=True, text=True)
+              print(diff.stdout[:8000])
+          else:
+              print("NOTE: No exact enum/bool default matched automatically; check the candidate lines above to add a targeted patch.")
+          PYEOF
 
           echo "=== gmrunner-src layout ==="
           find gmrunner-src -maxdepth 3 -not -path '*/.git/*' | head -n 80
@@ -128,12 +224,7 @@ jobs:
 
           if [ -n "$CMAKE_SRC" ] && [ -f "$TOOLCHAIN" ]; then
             echo "Configuring CMake from $CMAKE_SRC"
-            cmake -S "$CMAKE_SRC" -B gmrunner-build \
-              -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
-              -DANDROID_ABI=arm64-v8a \
-              -DANDROID_PLATFORM=android-24 \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DBUILD_SHARED_LIBS=ON
+            cmake -S "$CMAKE_SRC" -B gmrunner-build               -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN"               -DANDROID_ABI=arm64-v8a               -DANDROID_PLATFORM=android-24               -DCMAKE_BUILD_TYPE=Release               -DBUILD_SHARED_LIBS=ON
             cmake --build gmrunner-build -j
             find gmrunner-build -name "*.so" -exec cp -v {} G3Mdroid/NativeLibs/arm64-v8a/ \;
           elif [ -f gmrunner-src/android/gradlew ]; then
@@ -196,16 +287,7 @@ jobs:
           BUILD_TOOLS=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 2>/dev/null | sort -V | tail -1 || true)
           if [ -n "$BUILD_TOOLS" ] && [ -x "$BUILD_TOOLS/zipalign" ] && [ -x "$BUILD_TOOLS/apksigner" ]; then
             "$BUILD_TOOLS/zipalign" -p -f 4 out/G3Mdroid-signed.apk out/G3Mdroid-aligned.apk
-            "$BUILD_TOOLS/apksigner" sign \
-              --ks "$RUNNER_TEMP/g3mdroid.keystore" \
-              --ks-key-alias g3mdroid \
-              --ks-pass pass:g3mg3m \
-              --key-pass pass:g3mg3m \
-              --v1-signing-enabled true \
-              --v2-signing-enabled true \
-              --v3-signing-enabled true \
-              --out out/G3Mdroid-final.apk \
-              out/G3Mdroid-aligned.apk
+            "$BUILD_TOOLS/apksigner" sign               --ks "$RUNNER_TEMP/g3mdroid.keystore"               --ks-key-alias g3mdroid               --ks-pass pass:g3mg3m               --key-pass pass:g3mg3m               --v1-signing-enabled true               --v2-signing-enabled true               --v3-signing-enabled true               --out out/G3Mdroid-final.apk               out/G3Mdroid-aligned.apk
             rm -f out/G3Mdroid-signed.apk out/G3Mdroid-aligned.apk
             mv out/G3Mdroid-final.apk out/G3Mdroid-signed.apk
             "$BUILD_TOOLS/apksigner" verify --verbose --print-certs out/G3Mdroid-signed.apk
