@@ -256,5 +256,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: G3Mdroid-apk
-          path: out/G3Mdroid-signed.apk
+          name: DeltaLauncher-apk
+          path: out/deltaLancher-signed.apk
