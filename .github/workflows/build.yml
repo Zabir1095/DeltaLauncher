@@ -1,4 +1,4 @@
-name: Building APK
+name: Build APK
 
 on:
   push:
@@ -119,7 +119,7 @@ jobs:
           if os.path.exists(host_h):
               txt = open(host_h, "r", encoding="utf-8").read()
               new_txt = re.sub(r'(\bint\s+touchControls\s*=\s*)0(\s*;)', r'\g<1>2\2', txt)
-              new_txt = re.sub(r'(\bint\s+touchMode\s*=\s*)0(\s*;)', r'\g<1>2\2', new_txt)
+              new_txt = re.sub(r'(\bint\s+touchMode\s*=\s*)0(\s*;)', r'\g<1>2\2', txt)
               if new_txt != txt:
                   open(host_h, "w", encoding="utf-8").write(new_txt)
                   patched.append(host_h)
@@ -159,8 +159,10 @@ jobs:
               print(diff.stdout)
           PYEOF
 
-          echo "=== gmrunner-src layout ==="
-          find gmrunner-src -maxdepth 3 -not -path '*/.git/*' | head -n 80
+          echo "=== gmrunner-src/src renderer files ==="
+          find gmrunner-src/src -type f | sort | head -n 150 || true
+          echo "=== Archiving gmrunner-src/src for renderer inspection ==="
+          (cd gmrunner-src && python3 -c "import os, zipfile; z=zipfile.ZipFile('../gmrunner-src-dump.zip','w',zipfile.ZIP_DEFLATED); [z.write(os.path.join(r,f)) for r,_,fs in os.walk('src') for f in fs]; z.close()") || true
 
           mkdir -p G3Mdroid/NativeLibs/arm64-v8a
           NDK_DIR=$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 2>/dev/null | sort -V | tail -1 || true)
@@ -181,7 +183,12 @@ jobs:
 
           if [ -n "$CMAKE_SRC" ] && [ -f "$TOOLCHAIN" ]; then
             echo "Configuring CMake from $CMAKE_SRC"
-            cmake -S "$CMAKE_SRC" -B gmrunner-build               -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN"               -DANDROID_ABI=arm64-v8a               -DANDROID_PLATFORM=android-24               -DCMAKE_BUILD_TYPE=Release               -DBUILD_SHARED_LIBS=ON
+            cmake -S "$CMAKE_SRC" -B gmrunner-build \
+              -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
+              -DANDROID_ABI=arm64-v8a \
+              -DANDROID_PLATFORM=android-24 \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_SHARED_LIBS=ON
             cmake --build gmrunner-build -j
             find gmrunner-build -name "*.so" -exec cp -v {} G3Mdroid/NativeLibs/arm64-v8a/ \;
           elif [ -f gmrunner-src/android/gradlew ]; then
@@ -210,8 +217,44 @@ jobs:
             exit 1
           fi
 
+      - name: Build native xdelta3 helper (arm64-v8a)
+        continue-on-error: true
+        run: |
+          set -e
+          mkdir -p G3Mdroid/NativeLibs/arm64-v8a
+          NDK_DIR=$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 2>/dev/null | sort -V | tail -1 || true)
+          if [ -z "$NDK_DIR" ] && [ -n "$ANDROID_NDK_HOME" ]; then NDK_DIR="$ANDROID_NDK_HOME"; fi
+          CLANG=$(find "$NDK_DIR/toolchains/llvm/prebuilt" -name "aarch64-linux-android24-clang" 2>/dev/null | head -1 || true)
+          if [ -z "$CLANG" ]; then
+            CLANG=$(find "$NDK_DIR/toolchains/llvm/prebuilt" -name "aarch64-linux-android*-clang" 2>/dev/null | sort -V | head -1 || true)
+          fi
+          if [ -z "$CLANG" ]; then
+            echo "WARNING: Android NDK clang not found; skipping native xdelta3 helper."
+            exit 0
+          fi
+          rm -rf xdelta-src
+          git clone --depth 1 --branch release3_1_0 https://github.com/jmacd/xdelta.git xdelta-src \
+            || git clone --depth 1 https://github.com/jmacd/xdelta.git xdelta-src
+          XD_C=$(find xdelta-src -maxdepth 3 -name "xdelta3.c" | head -1)
+          XD_DIR=$(dirname "$XD_C")
+          "$CLANG" -O2 -I"$XD_DIR" \
+            -DSECONDARY_DJW=1 -DSECONDARY_FGK=1 -DXD3_MAIN=1 -DXD3_POSIX=1 \
+            -DXD3_USE_LARGEFILE64=1 -D_LARGEFILE64_SOURCE -D_FILE_OFFSET_BITS=64 \
+            -DHAVE_CONFIG_H=0 -DSIZEOF_SIZE_T=8 -DSIZEOF_UNSIGNED_LONG_LONG=8 \
+            -fPIE -pie "$XD_C" -o G3Mdroid/NativeLibs/arm64-v8a/libxdelta3.so -lm
+          chmod 755 G3Mdroid/NativeLibs/arm64-v8a/libxdelta3.so
+          ls -lh G3Mdroid/NativeLibs/arm64-v8a/libxdelta3.so
+
       - name: Restore (arm64 for everything)
         run: dotnet restore G3Mdroid/G3Mdroid.csproj -r android-arm64
+
+      - name: Upload gmRunner renderer source dump
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: gmrunner-src-dump
+          path: gmrunner-src-dump.zip
+          if-no-files-found: ignore
 
       - name: Build APK
         run: |
@@ -244,7 +287,16 @@ jobs:
           BUILD_TOOLS=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 2>/dev/null | sort -V | tail -1 || true)
           if [ -n "$BUILD_TOOLS" ] && [ -x "$BUILD_TOOLS/zipalign" ] && [ -x "$BUILD_TOOLS/apksigner" ]; then
             "$BUILD_TOOLS/zipalign" -p -f 4 out/G3Mdroid-signed.apk out/G3Mdroid-aligned.apk
-            "$BUILD_TOOLS/apksigner" sign               --ks "$RUNNER_TEMP/g3mdroid.keystore"               --ks-key-alias g3mdroid               --ks-pass pass:g3mg3m               --key-pass pass:g3mg3m               --v1-signing-enabled true               --v2-signing-enabled true               --v3-signing-enabled true               --out out/G3Mdroid-final.apk               out/G3Mdroid-aligned.apk
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks "$RUNNER_TEMP/g3mdroid.keystore" \
+              --ks-key-alias g3mdroid \
+              --ks-pass pass:g3mg3m \
+              --key-pass pass:g3mg3m \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --out out/G3Mdroid-final.apk \
+              out/G3Mdroid-aligned.apk
             rm -f out/G3Mdroid-signed.apk out/G3Mdroid-aligned.apk
             mv out/G3Mdroid-final.apk out/G3Mdroid-signed.apk
             "$BUILD_TOOLS/apksigner" verify --verbose --print-certs out/G3Mdroid-signed.apk
@@ -258,5 +310,3 @@ jobs:
         with:
           name: DeltaLauncher-apk
           path: out/G3Mdroid-signed.apk
-          
-          
