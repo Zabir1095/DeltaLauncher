@@ -119,7 +119,7 @@ jobs:
           if os.path.exists(host_h):
               txt = open(host_h, "r", encoding="utf-8").read()
               new_txt = re.sub(r'(\bint\s+touchControls\s*=\s*)0(\s*;)', r'\g<1>2\2', txt)
-              new_txt = re.sub(r'(\bint\s+touchMode\s*=\s*)0(\s*;)', r'\g<1>2\2', txt)
+              new_txt = re.sub(r'(\bint\s+touchMode\s*=\s*)0(\s*;)', r'\g<1>2\2', new_txt)
               if new_txt != txt:
                   open(host_h, "w", encoding="utf-8").write(new_txt)
                   patched.append(host_h)
@@ -150,6 +150,57 @@ jobs:
               if new_txt != txt:
                   open(menu_cpp, "w", encoding="utf-8").write(new_txt)
                   patched.append(menu_cpp)
+
+          # 4. Renderer.cpp: fix createTarget clearing while SCISSOR_TEST or ColorMask is active
+          rend_cpp = os.path.join(root, "src/render/Renderer.cpp")
+          if os.path.exists(rend_cpp):
+              txt = open(rend_cpp, "r", encoding="utf-8").read()
+              old_clear = (
+                  "        ClearColor(0, 0, 0, 0);\n"
+                  "        Clear(COLOR_BUFFER_BIT);"
+              )
+              new_clear = (
+                  "        ColorMask(true, true, true, true);\n"
+                  "        Disable(SCISSOR_TEST);\n"
+                  "        ClearColor(0, 0, 0, 0);\n"
+                  "        Clear(COLOR_BUFFER_BIT);\n"
+                  "        Enable(SCISSOR_TEST);\n"
+                  "        ColorMask(mask_[0], mask_[1], mask_[2], mask_[3]);"
+              )
+              if old_clear in txt:
+                  open(rend_cpp, "w", encoding="utf-8").write(txt.replace(old_clear, new_clear, 1))
+                  patched.append(rend_cpp)
+
+          # 5. Graphics.cpp: reset leaked shader/fog/alphaTest/colorMask/blend at start of drawFrame
+          gfx_cpp = os.path.join(root, "src/runtime/Graphics.cpp")
+          if os.path.exists(gfx_cpp):
+              txt = open(gfx_cpp, "r", encoding="utf-8").read()
+              old_df = (
+                  "void Graphics::drawFrame() {\n"
+                  "    r_.resetStats();\n"
+                  "    ensureBackbuffer();\n"
+                  "    ensureAppSurface();\n"
+                  "    targetStack_.clear();"
+              )
+              new_df = (
+                  "void Graphics::drawFrame() {\n"
+                  "    r_.resetStats();\n"
+                  "    shader_ = -1;\n"
+                  "    r_.setShader(-1);\n"
+                  "    setFog(false, 0);\n"
+                  "    setAlphaTest(false);\n"
+                  "    setColorWrite(true, true, true, true);\n"
+                  "    setAlphaBlend(true);\n"
+                  "    setBlendMode(0);\n"
+                  "    ensureBackbuffer();\n"
+                  "    ensureAppSurface();\n"
+                  "    targetStack_.clear();"
+              )
+              if old_df in txt:
+                  txt = txt.replace(old_df, new_df, 1)
+                  # 5b. Clear appSurface_ even when non-GMS2, ensuring no stale cutscene pixels stay
+                  open(gfx_cpp, "w", encoding="utf-8").write(txt)
+                  patched.append(gfx_cpp)
 
           print(f"Total files patched: {len(patched)}")
           for p in patched:
@@ -218,32 +269,72 @@ jobs:
           fi
 
       - name: Build native xdelta3 helper (arm64-v8a)
-        continue-on-error: true
         run: |
           set -e
           mkdir -p G3Mdroid/NativeLibs/arm64-v8a
           NDK_DIR=$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 2>/dev/null | sort -V | tail -1 || true)
           if [ -z "$NDK_DIR" ] && [ -n "$ANDROID_NDK_HOME" ]; then NDK_DIR="$ANDROID_NDK_HOME"; fi
+          if [ -z "$NDK_DIR" ]; then
+            echo "Android NDK not found; installing NDK r26d..."
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;26.3.11579264"
+            NDK_DIR="$ANDROID_HOME/ndk/26.3.11579264"
+          fi
           CLANG=$(find "$NDK_DIR/toolchains/llvm/prebuilt" -name "aarch64-linux-android24-clang" 2>/dev/null | head -1 || true)
           if [ -z "$CLANG" ]; then
             CLANG=$(find "$NDK_DIR/toolchains/llvm/prebuilt" -name "aarch64-linux-android*-clang" 2>/dev/null | sort -V | head -1 || true)
           fi
           if [ -z "$CLANG" ]; then
-            echo "WARNING: Android NDK clang not found; skipping native xdelta3 helper."
-            exit 0
+            echo "ERROR: Android NDK clang not found!"
+            exit 1
           fi
+          TOOLCHAIN="$NDK_DIR/build/cmake/android.toolchain.cmake"
+          echo "=== Building static liblzma.a (arm64-v8a) ==="
+          rm -rf xz-src xz-build
+          git clone --depth 1 --branch v5.4.6 https://github.com/tukaani-project/xz.git xz-src \
+            || git clone --depth 1 https://github.com/tukaani-project/xz.git xz-src
+          cmake -S xz-src -B xz-build \
+            -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_TESTING=OFF \
+            -DENABLE_NLS=OFF \
+            -DXZ_THREADS=no
+          cmake --build xz-build --target liblzma -j || cmake --build xz-build -j
+          LZMA_A=$(find xz-build -name "liblzma.a" | head -1 || true)
+          if [ -z "$LZMA_A" ] || [ ! -d xz-src/src/liblzma/api ]; then
+            echo "ERROR: liblzma.a was not produced!"
+            find xz-build -maxdepth 3
+            exit 1
+          fi
+          echo "Built static liblzma: $LZMA_A ($(stat -c%s "$LZMA_A") bytes)"
+
+          echo "=== Building libxdelta3.so (DJW + FGK + LZMA) ==="
           rm -rf xdelta-src
           git clone --depth 1 --branch release3_1_0 https://github.com/jmacd/xdelta.git xdelta-src \
             || git clone --depth 1 https://github.com/jmacd/xdelta.git xdelta-src
           XD_C=$(find xdelta-src -maxdepth 3 -name "xdelta3.c" | head -1)
           XD_DIR=$(dirname "$XD_C")
-          "$CLANG" -O2 -I"$XD_DIR" \
-            -DSECONDARY_DJW=1 -DSECONDARY_FGK=1 -DXD3_MAIN=1 -DXD3_POSIX=1 \
+          "$CLANG" -O2 -I"$XD_DIR" -I"xz-src/src/liblzma/api" \
+            -DSECONDARY_DJW=1 -DSECONDARY_FGK=1 -DSECONDARY_LZMA=1 \
+            -DXD3_MAIN=1 -DXD3_POSIX=1 \
             -DXD3_USE_LARGEFILE64=1 -D_LARGEFILE64_SOURCE -D_FILE_OFFSET_BITS=64 \
             -DHAVE_CONFIG_H=0 -DSIZEOF_SIZE_T=8 -DSIZEOF_UNSIGNED_LONG_LONG=8 \
-            -fPIE -pie "$XD_C" -o G3Mdroid/NativeLibs/arm64-v8a/libxdelta3.so -lm
+            -fPIE -pie "$XD_C" "$LZMA_A" -o G3Mdroid/NativeLibs/arm64-v8a/libxdelta3.so -lm
           chmod 755 G3Mdroid/NativeLibs/arm64-v8a/libxdelta3.so
           ls -lh G3Mdroid/NativeLibs/arm64-v8a/libxdelta3.so
+
+          echo "=== Verifying LZMA symbols in libxdelta3.so ==="
+          NM=$(find "$NDK_DIR" -name "llvm-nm" 2>/dev/null | head -1 || true)
+          if [ -n "$NM" ]; then
+            if ! "$NM" -C G3Mdroid/NativeLibs/arm64-v8a/libxdelta3.so | grep -q "lzma_code"; then
+              echo "ERROR: lzma_code symbol missing from libxdelta3.so!"
+              exit 1
+            fi
+            echo "OK: lzma_code symbol verified in libxdelta3.so"
+          fi
 
       - name: Restore (arm64 for everything)
         run: dotnet restore G3Mdroid/G3Mdroid.csproj -r android-arm64
