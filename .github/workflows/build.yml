@@ -1,4 +1,4 @@
-name: Build APK
+name: Build DeltaLauncher APK
 
 on:
   push:
@@ -25,7 +25,7 @@ jobs:
       - name: Unpack project zip
         run: |
           set -e
-          ZIP=$(ls *.zip 2>/dev/null | head -1 || true)
+          if [ -f "DeltaLauncher.zip" ]; then ZIP="DeltaLauncher.zip"; else ZIP=$(ls *.zip 2>/dev/null | head -1 || true); fi
           if [ -n "$ZIP" ]; then
             mkdir -p _unpack
             unzip -qo "$ZIP" -d _unpack
@@ -191,6 +191,7 @@ jobs:
                   "    setAlphaTest(false);\n"
                   "    setColorWrite(true, true, true, true);\n"
                   "    setAlphaBlend(true);\n"
+                  "    setBlendEquation(0x8006, 0x8006);\n"
                   "    setBlendMode(0);\n"
                   "    ensureBackbuffer();\n"
                   "    ensureAppSurface();\n"
@@ -198,7 +199,18 @@ jobs:
               )
               if old_df in txt:
                   txt = txt.replace(old_df, new_df, 1)
-                  # 5b. Clear appSurface_ even when non-GMS2, ensuring no stale cutscene pixels stay
+                  # 5b. Also reset blendEq_ inside present() before blitting backbuffer to screen
+                  old_pres = (
+                      "    r_.setColorMask(true, true, true, true);\n"
+                      "    bindAndSetup(-1, screenW, screenH);"
+                  )
+                  new_pres = (
+                      "    r_.setColorMask(true, true, true, true);\n"
+                      "    setBlendEquation(0x8006, 0x8006);\n"
+                      "    bindAndSetup(-1, screenW, screenH);"
+                  )
+                  if old_pres in txt:
+                      txt = txt.replace(old_pres, new_pres, 1)
                   open(gfx_cpp, "w", encoding="utf-8").write(txt)
                   patched.append(gfx_cpp)
 
@@ -234,12 +246,7 @@ jobs:
 
           if [ -n "$CMAKE_SRC" ] && [ -f "$TOOLCHAIN" ]; then
             echo "Configuring CMake from $CMAKE_SRC"
-            cmake -S "$CMAKE_SRC" -B gmrunner-build \
-              -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
-              -DANDROID_ABI=arm64-v8a \
-              -DANDROID_PLATFORM=android-24 \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DBUILD_SHARED_LIBS=ON
+            cmake -S "$CMAKE_SRC" -B gmrunner-build               -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN"               -DANDROID_ABI=arm64-v8a               -DANDROID_PLATFORM=android-24               -DCMAKE_BUILD_TYPE=Release               -DBUILD_SHARED_LIBS=ON
             cmake --build gmrunner-build -j
             find gmrunner-build -name "*.so" -exec cp -v {} G3Mdroid/NativeLibs/arm64-v8a/ \;
           elif [ -f gmrunner-src/android/gradlew ]; then
@@ -378,16 +385,7 @@ jobs:
           BUILD_TOOLS=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 2>/dev/null | sort -V | tail -1 || true)
           if [ -n "$BUILD_TOOLS" ] && [ -x "$BUILD_TOOLS/zipalign" ] && [ -x "$BUILD_TOOLS/apksigner" ]; then
             "$BUILD_TOOLS/zipalign" -p -f 4 out/G3Mdroid-signed.apk out/G3Mdroid-aligned.apk
-            "$BUILD_TOOLS/apksigner" sign \
-              --ks "$RUNNER_TEMP/g3mdroid.keystore" \
-              --ks-key-alias g3mdroid \
-              --ks-pass pass:g3mg3m \
-              --key-pass pass:g3mg3m \
-              --v1-signing-enabled true \
-              --v2-signing-enabled true \
-              --v3-signing-enabled true \
-              --out out/G3Mdroid-final.apk \
-              out/G3Mdroid-aligned.apk
+            "$BUILD_TOOLS/apksigner" sign               --ks "$RUNNER_TEMP/g3mdroid.keystore"               --ks-key-alias g3mdroid               --ks-pass pass:g3mg3m               --key-pass pass:g3mg3m               --v1-signing-enabled true               --v2-signing-enabled true               --v3-signing-enabled true               --out out/G3Mdroid-final.apk               out/G3Mdroid-aligned.apk
             rm -f out/G3Mdroid-signed.apk out/G3Mdroid-aligned.apk
             mv out/G3Mdroid-final.apk out/G3Mdroid-signed.apk
             "$BUILD_TOOLS/apksigner" verify --verbose --print-certs out/G3Mdroid-signed.apk
